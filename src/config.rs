@@ -307,6 +307,73 @@ fn config_path() -> PathBuf {
     dirs_home().join(".config/dot-agent-deck/config.toml")
 }
 
+/// The per-instance handoff-namespace segment.
+///
+/// dot-agent-deck instances are distinguished by their config path
+/// (`DOT_AGENT_DECK_CONFIG`), which by convention lives at
+/// `<...>/instances/<id>/config.toml`. Two instances that share one pane cwd
+/// would otherwise clobber each other's flat `.dot-agent-deck/<file>` handoff
+/// files (bustapipes/dot-agent-deck#1). Writing every handoff file under
+/// `.dot-agent-deck/<instance-id>/` keeps concurrent instances separate.
+///
+/// The id is `basename(parent(DOT_AGENT_DECK_CONFIG))` — e.g.
+/// `/run/dot-agent-deck/instances/foo/config.toml` -> `foo`. It falls back to
+/// `"default"` when the env var is unset or empty.
+///
+/// KNOWN LIMITATION: two *bare* decks (both launched with `DOT_AGENT_DECK_CONFIG`
+/// unset) both derive `"default"` and so still share one handoff namespace — they
+/// can clobber each other exactly as the un-namespaced code did. There is no
+/// per-process id to fall back to, so this is by design; the recommendation is to
+/// always launch concurrent decks via `dad-instance <id>` (which sets a distinct
+/// `DOT_AGENT_DECK_CONFIG` per instance), never two bare `dot-agent-deck`s in the
+/// same cwd.
+///
+/// SECURITY: the returned id becomes BOTH a *directory name* joined under the
+/// pane cwd AND part of the agent-facing `Read .dot-agent-deck/<id>/...` one-liner
+/// that is submitted into a PTY. A value of `..` (or anything carrying a path
+/// separator) would escape `.dot-agent-deck/` — a path-traversal write outside the
+/// handoff tree — and a newline/ESC/space/Unicode segment would be a
+/// prompt/terminal-injection residual in that submitted one-liner. So the id is a
+/// STRICT ALLOW-LIST: a segment that is empty, `.`, `..`, non-UTF-8, or contains
+/// any char outside `[A-Za-z0-9_-]` is rejected back to `"default"`. This mirrors
+/// the `sanitize_role_name` idiom (but rejects the whole segment rather than
+/// stripping chars). The real ids (`mux-6`, `mouse`) are allow-list-clean, so this
+/// is a guard with no functional regression — keep it.
+pub fn instance_id() -> String {
+    const DEFAULT: &str = "default";
+    let raw = match std::env::var("DOT_AGENT_DECK_CONFIG") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return DEFAULT.to_string(),
+    };
+    // Normalize a trailing path separator before taking `basename(parent())` so a
+    // config path written with a trailing slash doesn't leave an empty last
+    // component and read one segment short.
+    let raw = raw.trim_end_matches(['/', '\\']);
+    // `Path::file_name` already returns the last *normal* component (and `None`
+    // for a path ending in `.`/`..` or `/`), but we re-check explicitly so the
+    // traversal guard is legible at the call site rather than implied by std.
+    let segment = std::path::Path::new(raw)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str());
+    // STRICT ALLOW-LIST: reject the whole segment (back to "default") unless every
+    // char is in [A-Za-z0-9_-]. This subsumes the separator/traversal structural
+    // checks and additionally blocks the injection-residual chars (newline, ESC,
+    // space, Unicode) that the old separators-only guard let through.
+    match segment {
+        Some(s)
+            if !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
+        {
+            s.to_string()
+        }
+        _ => DEFAULT.to_string(),
+    }
+}
+
 fn session_path() -> PathBuf {
     if let Ok(dir) = std::env::var("DOT_AGENT_DECK_SESSION") {
         return PathBuf::from(dir);
@@ -1287,6 +1354,76 @@ pub fn load_features_file(
 mod tests {
     use super::*;
     use spec::spec;
+
+    /// MUST-FIX 2 (audit low-sev): `instance_id()` is a STRICT allow-list. A
+    /// config path whose instance segment carries any char outside `[A-Za-z0-9_-]`
+    /// — here a space, and (separately) a newline — must NOT flow into the handoff
+    /// dir name or the PTY-submitted `Read .dot-agent-deck/<id>/...` one-liner; it
+    /// falls back to `"default"`. `..` is rejected too (the traversal guard). A
+    /// clean id (`mux-6`) and a trailing-slash config path are preserved (NIT a).
+    /// Env-locked: `DOT_AGENT_DECK_CONFIG` is process-global, so this serializes
+    /// on `STATE_DIR_ENV_LOCK` like the state.rs handoff-path tests.
+    #[test]
+    fn instance_id_strict_allow_list_rejects_junk_chars_to_default() {
+        let _env = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        /// RAII save/restore for `DOT_AGENT_DECK_CONFIG`; caller holds the lock.
+        struct ConfigEnvGuard(Option<String>);
+        impl ConfigEnvGuard {
+            fn set(value: &str) -> Self {
+                let prev = std::env::var("DOT_AGENT_DECK_CONFIG").ok();
+                // SAFETY: STATE_DIR_ENV_LOCK is held for this guard's lifetime,
+                // serializing all DOT_AGENT_DECK_CONFIG mutation; restored on drop.
+                unsafe { std::env::set_var("DOT_AGENT_DECK_CONFIG", value) };
+                Self(prev)
+            }
+        }
+        impl Drop for ConfigEnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: see ConfigEnvGuard::set.
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("DOT_AGENT_DECK_CONFIG", v),
+                        None => std::env::remove_var("DOT_AGENT_DECK_CONFIG"),
+                    }
+                }
+            }
+        }
+
+        // Control: a clean, allow-list-clean id is preserved.
+        {
+            let _g = ConfigEnvGuard::set("/run/dot-agent-deck/instances/mux-6/config.toml");
+            assert_eq!(instance_id(), "mux-6");
+        }
+        // NIT (a): a trailing slash on the config path still resolves the real id.
+        {
+            let _g = ConfigEnvGuard::set("/run/dot-agent-deck/instances/mux-6/config.toml/");
+            assert_eq!(
+                instance_id(),
+                "mux-6",
+                "a trailing slash must not shift the segment"
+            );
+        }
+        // A space in the segment forces the fallback.
+        {
+            let _g = ConfigEnvGuard::set("/run/dot-agent-deck/instances/foo bar/config.toml");
+            assert_eq!(instance_id(), "default", "a space must force the fallback");
+        }
+        // A newline in the segment forces the fallback (injection residual).
+        {
+            let _g = ConfigEnvGuard::set("/run/dot-agent-deck/instances/foo\nbar/config.toml");
+            assert_eq!(
+                instance_id(),
+                "default",
+                "a newline must force the fallback"
+            );
+        }
+        // Traversal (`..`) is still rejected.
+        {
+            let _g = ConfigEnvGuard::set("/run/dot-agent-deck/instances/../config.toml");
+            assert_eq!(instance_id(), "default", "`..` must force the fallback");
+        }
+    }
 
     /// Scenario: Drive a `SnapshotCoalescer` (interval 500ms) synchronously with
     /// a 50-change burst all observed at the same instant — after each

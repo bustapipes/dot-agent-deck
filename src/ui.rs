@@ -1828,12 +1828,22 @@ fn build_orchestrator_context(config: &OrchestrationConfig) -> String {
 /// Write the orchestrator context to a file and return a one-liner to inject.
 /// Multi-line prompts don't submit in Claude Code via PTY, so we use a file reference.
 fn prepare_orchestrator_prompt(config: &OrchestrationConfig, cwd: &str) -> Option<String> {
-    let dir = std::path::Path::new(cwd).join(".dot-agent-deck");
+    // Namespace the handoff file under the per-instance subdir so two
+    // concurrent dot-agent-deck instances sharing this cwd don't clobber each
+    // other's orchestrator-context.md (bustapipes/dot-agent-deck#1). The writer
+    // path and the agent-facing relative path returned below MUST carry the
+    // same `instance` segment.
+    let instance = config::instance_id();
+    let dir = std::path::Path::new(cwd)
+        .join(".dot-agent-deck")
+        .join(&instance);
     std::fs::create_dir_all(&dir).ok()?;
     let file_path = dir.join("orchestrator-context.md");
     let content = build_orchestrator_context(config);
     std::fs::write(&file_path, &content).ok()?;
-    Some("Read .dot-agent-deck/orchestrator-context.md for your role, available agents, and delegation protocol. Acknowledge your role and wait for instructions.".to_string())
+    Some(format!(
+        "Read .dot-agent-deck/{instance}/orchestrator-context.md for your role, available agents, and delegation protocol. Acknowledge your role and wait for instructions."
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -14928,6 +14938,14 @@ mod tests {
     fn prepare_orchestrator_prompt_returns_full_content() {
         use crate::project_config::{OrchestrationConfig, OrchestrationRoleConfig};
 
+        // Pin the per-instance namespace deterministically: hold the env lock
+        // and force DOT_AGENT_DECK_CONFIG unset so the handoff lands under the
+        // `default` instance dir regardless of a concurrent namespacing test.
+        let _env = crate::config::STATE_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cfg = ConfigEnvGuard::set(None);
+
         let config = OrchestrationConfig {
             name: "test".to_string(),
             roles: vec![
@@ -14958,12 +14976,134 @@ mod tests {
         // One-liner referencing the file.
         assert!(prompt.contains("orchestrator-context.md"));
         assert!(!prompt.contains('\n'));
-        // File was written with full content.
-        let file_path = dir.path().join(".dot-agent-deck/orchestrator-context.md");
+        // File was written with full content, namespaced under the per-instance
+        // (`default`, env unset) handoff dir.
+        let file_path = dir
+            .path()
+            .join(".dot-agent-deck/default/orchestrator-context.md");
         assert!(file_path.exists());
         let content = std::fs::read_to_string(file_path).unwrap();
         assert!(content.contains("Available agents"));
         assert!(content.contains("**worker**: Does work"));
+    }
+
+    // -----------------------------------------------------------------------
+    // RED — per-instance handoff-file namespacing (bustapipes/dot-agent-deck#1).
+    //
+    // The orchestrator-context handoff file must also live under the
+    // per-instance dir `<cwd>/.dot-agent-deck/<instance-id>/`, where the
+    // instance id is `basename(parent(DOT_AGENT_DECK_CONFIG))` (fallback
+    // `default` when unset) — so concurrent instances sharing one cwd don't
+    // clobber each other's `orchestrator-context.md`.
+    //
+    // These drive the REAL writer (`prepare_orchestrator_prompt`), so they go
+    // GREEN only when the production path logic is fixed. Against the current
+    // flat-path code they FAIL on the assertion (a true RED). The pre-existing
+    // flat-path test above is intentionally left as-is — the coder updates it
+    // when the behavior changes.
+    //
+    // They mutate the process-global `DOT_AGENT_DECK_CONFIG`; they serialize on
+    // `STATE_DIR_ENV_LOCK` and save/restore the prior value via `ConfigEnvGuard`.
+    // -----------------------------------------------------------------------
+
+    /// RAII save/restore for `DOT_AGENT_DECK_CONFIG`. The caller MUST hold
+    /// `crate::config::STATE_DIR_ENV_LOCK` for this guard's whole lifetime.
+    struct ConfigEnvGuard {
+        prev: Option<String>,
+    }
+    impl ConfigEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let prev = std::env::var("DOT_AGENT_DECK_CONFIG").ok();
+            // SAFETY: STATE_DIR_ENV_LOCK is held by the caller, serializing all
+            // env mutation; the prior value is restored on drop.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var("DOT_AGENT_DECK_CONFIG", v),
+                    None => std::env::remove_var("DOT_AGENT_DECK_CONFIG"),
+                }
+            }
+            Self { prev }
+        }
+    }
+    impl Drop for ConfigEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: see ConfigEnvGuard::set.
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("DOT_AGENT_DECK_CONFIG", v),
+                    None => std::env::remove_var("DOT_AGENT_DECK_CONFIG"),
+                }
+            }
+        }
+    }
+
+    fn single_role_orchestration() -> OrchestrationConfig {
+        OrchestrationConfig {
+            name: "test".to_string(),
+            roles: vec![OrchestrationRoleConfig {
+                name: "lead".to_string(),
+                command: "claude".to_string(),
+                start: true,
+                description: None,
+                prompt_template: None,
+                clear: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn orchestrator_context_handoff_path_namespaced_by_config_instance_id() {
+        let _env = crate::config::STATE_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cfg = ConfigEnvGuard::set(Some("/var/run/dot-agent-deck/instances/foo/config.toml"));
+
+        let config = single_role_orchestration();
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let prompt = prepare_orchestrator_prompt(&config, cwd);
+        assert!(prompt.is_some());
+
+        let expected = dir
+            .path()
+            .join(".dot-agent-deck/foo/orchestrator-context.md");
+        let flat = dir.path().join(".dot-agent-deck/orchestrator-context.md");
+        assert!(
+            expected.exists(),
+            "orchestrator-context handoff must be namespaced by instance id: \
+             expected {} to exist; flat path {} exists = {}",
+            expected.display(),
+            flat.display(),
+            flat.exists(),
+        );
+    }
+
+    #[test]
+    fn orchestrator_context_handoff_path_defaults_when_config_unset() {
+        let _env = crate::config::STATE_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cfg = ConfigEnvGuard::set(None);
+
+        let config = single_role_orchestration();
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let prompt = prepare_orchestrator_prompt(&config, cwd);
+        assert!(prompt.is_some());
+
+        let expected = dir
+            .path()
+            .join(".dot-agent-deck/default/orchestrator-context.md");
+        let flat = dir.path().join(".dot-agent-deck/orchestrator-context.md");
+        assert!(
+            expected.exists(),
+            "orchestrator-context handoff must fall back to the 'default' \
+             instance dir when DOT_AGENT_DECK_CONFIG is unset: expected {} to \
+             exist; flat path {} exists = {}",
+            expected.display(),
+            flat.display(),
+            flat.exists(),
+        );
     }
 
     #[test]

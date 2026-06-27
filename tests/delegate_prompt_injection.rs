@@ -130,7 +130,9 @@ async fn delegate_injects_single_line_pointer_and_keeps_footer_in_task_file() {
     state.handle_delegate(signal, &registry, &event_tx).await;
 
     // 1) The injected pane prompt must be the single-line file pointer.
-    let pointer = b"Read .dot-agent-deck/worker-task-coder.md for your task.";
+    //    Namespaced under the per-instance subdir (bustapipes/dot-agent-deck#1);
+    //    with DOT_AGENT_DECK_CONFIG unset in the test env the id is "default".
+    let pointer = b"Read .dot-agent-deck/default/worker-task-coder.md for your task.";
     let snap =
         wait_for_snapshot_needle(&registry, &worker_agent_id, pointer, Duration::from_secs(5))
             .await;
@@ -153,10 +155,12 @@ async fn delegate_injects_single_line_pointer_and_keeps_footer_in_task_file() {
          the footer belongs in the task file, not the injected prompt. snapshot = {snap_str:?}"
     );
 
-    // 3) The footer (and the task body) must live in the worker task file.
+    // 3) The footer (and the task body) must live in the worker task file —
+    //    under the per-instance subdir ("default", env unset).
     let task_file = cwd
         .path()
         .join(".dot-agent-deck")
+        .join("default")
         .join("worker-task-coder.md");
     let mut file_body = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

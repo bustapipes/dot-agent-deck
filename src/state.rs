@@ -433,7 +433,16 @@ async fn dispatch_one_owned(
     // across every worker and broke the moment two role panes
     // were started in different cwds.
     let task_body = if let Some(cwd) = cwd.as_deref() {
-        let dir = std::path::Path::new(cwd).join(".dot-agent-deck");
+        // Namespace the handoff file under the per-instance subdir so two
+        // concurrent dot-agent-deck instances sharing this cwd don't clobber
+        // each other's worker-task file (bustapipes/dot-agent-deck#1). The
+        // writer path and the agent-facing relative path below MUST carry the
+        // same `instance` segment, or the agent is told to read a file the
+        // writer never wrote.
+        let instance = crate::config::instance_id();
+        let dir = std::path::Path::new(cwd)
+            .join(".dot-agent-deck")
+            .join(&instance);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             warn!(
                 dir = %dir.display(),
@@ -454,7 +463,7 @@ async fn dispatch_one_owned(
                 "delegate: failed to write worker task file"
             );
         }
-        format!("Read .dot-agent-deck/worker-task-{safe_name}.md for your task.")
+        format!("Read .dot-agent-deck/{instance}/worker-task-{safe_name}.md for your task.")
     } else {
         // Defensive: the daemon's StartAgent handler always
         // records `pane_cwd_map` for orchestration panes (see
@@ -910,10 +919,17 @@ impl AppState {
             return;
         }
 
-        // Write summary to .dot-agent-deck/work-done-{role}.md
+        // Write summary to .dot-agent-deck/<instance-id>/work-done-{role}.md.
+        // Namespaced per instance so concurrent instances sharing this cwd
+        // don't clobber each other's work-done file (bustapipes/dot-agent-deck#1).
+        // The agent-facing relative path in the orchestrator feedback below
+        // MUST carry the same `instance` segment as this writer.
         let safe_name = sanitize_role_name(&role_name);
+        let instance = crate::config::instance_id();
         if let Some(cwd) = self.pane_cwd_map.get(&signal.pane_id) {
-            let dir = std::path::Path::new(cwd).join(".dot-agent-deck");
+            let dir = std::path::Path::new(cwd)
+                .join(".dot-agent-deck")
+                .join(&instance);
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 warn!(dir = %dir.display(), role = %role_name, error = %e, "failed to create work-done directory");
             }
@@ -952,7 +968,7 @@ impl AppState {
 
         let feedback = format!(
             "Worker {safe_name} has completed their task. \
-             Read .dot-agent-deck/work-done-{safe_name}.md for their full report."
+             Read .dot-agent-deck/{instance}/work-done-{safe_name}.md for their full report."
         );
         if let Err(e) = registry
             .write_to_pane_and_submit(&orch_pane_id, &feedback)
@@ -1277,5 +1293,201 @@ mod tests {
 
         let no_template = compose_worker_task_file(None, "Implement the fallback.");
         assert!(no_template.starts_with("Implement the fallback.\n\n## When done"));
+    }
+
+    // -----------------------------------------------------------------------
+    // RED — per-instance handoff-file namespacing (bustapipes/dot-agent-deck#1).
+    //
+    // Two concurrent dot-agent-deck instances that share one pane cwd currently
+    // clobber each other's FLAT `<cwd>/.dot-agent-deck/<file>` handoff files.
+    // The fix writes each instance's handoff files under
+    // `<cwd>/.dot-agent-deck/<instance-id>/<file>`, where the instance id is
+    // `basename(parent(DOT_AGENT_DECK_CONFIG))` — e.g.
+    // `.../instances/foo/config.toml` -> `foo` — and falls back to `default`
+    // when the env var is unset.
+    //
+    // These drive the REAL writers (`dispatch_one_owned` for worker-task,
+    // `handle_work_done` for work-done) end to end, so they go GREEN only when
+    // the production path logic is fixed — they do NOT reimplement the path.
+    // Against the current flat-path code they FAIL on the assertion (a true RED,
+    // not a compile error).
+    //
+    // The tests mutate the process-global `DOT_AGENT_DECK_CONFIG`; they
+    // serialize on `STATE_DIR_ENV_LOCK` (the estate env-test lock) and
+    // save/restore the prior value via `ConfigEnvGuard`.
+    // -----------------------------------------------------------------------
+
+    use crate::config::STATE_DIR_ENV_LOCK;
+
+    /// Drive an async future to completion on a fresh current-thread runtime so
+    /// the `STATE_DIR_ENV_LOCK` guard (a std Mutex) is never held across an
+    /// `.await` inside an async test fn.
+    fn run_async<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime")
+            .block_on(fut)
+    }
+
+    /// RAII save/restore for `DOT_AGENT_DECK_CONFIG`. The caller MUST hold
+    /// `STATE_DIR_ENV_LOCK` for this guard's whole lifetime.
+    struct ConfigEnvGuard {
+        prev: Option<String>,
+    }
+    impl ConfigEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let prev = std::env::var("DOT_AGENT_DECK_CONFIG").ok();
+            // SAFETY: STATE_DIR_ENV_LOCK is held by the caller, serializing all
+            // env mutation; the prior value is restored on drop.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var("DOT_AGENT_DECK_CONFIG", v),
+                    None => std::env::remove_var("DOT_AGENT_DECK_CONFIG"),
+                }
+            }
+            Self { prev }
+        }
+    }
+    impl Drop for ConfigEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: see ConfigEnvGuard::set.
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("DOT_AGENT_DECK_CONFIG", v),
+                    None => std::env::remove_var("DOT_AGENT_DECK_CONFIG"),
+                }
+            }
+        }
+    }
+
+    /// Drive `dispatch_one_owned` against a tempdir cwd with no project config
+    /// (so role lookup returns None: the worker-task file is written, the
+    /// clear=true respawn is skipped, and the missing-pane prompt write fails
+    /// gracefully). Returns the cwd tempdir so the caller can assert the path.
+    fn write_worker_task_into(cwd: &str) {
+        let registry = Arc::new(AgentPtyRegistry::new());
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        run_async(dispatch_one_owned(
+            registry,
+            event_tx,
+            Some(("demo".to_string(), cwd.to_string())),
+            "orchestrator-pane".to_string(),
+            "coder".to_string(),
+            "worker-pane".to_string(),
+            "do the thing".to_string(),
+            Some(cwd.to_string()),
+        ));
+    }
+
+    /// Drive `handle_work_done` for a single worker pane with no orchestrator
+    /// pane registered (so after the work-done file is written, no orchestrator
+    /// is found and the method returns without touching the registry).
+    fn write_work_done_into(cwd: &str) {
+        let mut state = AppState::default();
+        let pane = "worker-pane".to_string();
+        state
+            .pane_role_map
+            .insert(pane.clone(), "coder".to_string());
+        state.pane_cwd_map.insert(pane.clone(), cwd.to_string());
+
+        let registry = AgentPtyRegistry::new();
+        let signal = WorkDoneSignal {
+            pane_id: pane,
+            task: "all done".to_string(),
+            done: false,
+            timestamp: Utc::now(),
+        };
+        run_async(state.handle_work_done(signal, &registry));
+    }
+
+    #[test]
+    fn worker_task_handoff_path_namespaced_by_config_instance_id() {
+        let _env = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cfg = ConfigEnvGuard::set(Some("/var/run/dot-agent-deck/instances/foo/config.toml"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_str().expect("utf8 cwd").to_string();
+        write_worker_task_into(&cwd);
+
+        let expected = dir.path().join(".dot-agent-deck/foo/worker-task-coder.md");
+        let flat = dir.path().join(".dot-agent-deck/worker-task-coder.md");
+        assert!(
+            expected.exists(),
+            "worker-task handoff must be namespaced by instance id: \
+             expected {} to exist; flat path {} exists = {}",
+            expected.display(),
+            flat.display(),
+            flat.exists(),
+        );
+    }
+
+    #[test]
+    fn worker_task_handoff_path_defaults_when_config_unset() {
+        let _env = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cfg = ConfigEnvGuard::set(None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_str().expect("utf8 cwd").to_string();
+        write_worker_task_into(&cwd);
+
+        let expected = dir
+            .path()
+            .join(".dot-agent-deck/default/worker-task-coder.md");
+        let flat = dir.path().join(".dot-agent-deck/worker-task-coder.md");
+        assert!(
+            expected.exists(),
+            "worker-task handoff must fall back to the 'default' instance dir \
+             when DOT_AGENT_DECK_CONFIG is unset: expected {} to exist; \
+             flat path {} exists = {}",
+            expected.display(),
+            flat.display(),
+            flat.exists(),
+        );
+    }
+
+    #[test]
+    fn work_done_handoff_path_namespaced_by_config_instance_id() {
+        let _env = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cfg = ConfigEnvGuard::set(Some("/var/run/dot-agent-deck/instances/foo/config.toml"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_str().expect("utf8 cwd").to_string();
+        write_work_done_into(&cwd);
+
+        let expected = dir.path().join(".dot-agent-deck/foo/work-done-coder.md");
+        let flat = dir.path().join(".dot-agent-deck/work-done-coder.md");
+        assert!(
+            expected.exists(),
+            "work-done handoff must be namespaced by instance id: \
+             expected {} to exist; flat path {} exists = {}",
+            expected.display(),
+            flat.display(),
+            flat.exists(),
+        );
+    }
+
+    #[test]
+    fn work_done_handoff_path_defaults_when_config_unset() {
+        let _env = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cfg = ConfigEnvGuard::set(None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_str().expect("utf8 cwd").to_string();
+        write_work_done_into(&cwd);
+
+        let expected = dir
+            .path()
+            .join(".dot-agent-deck/default/work-done-coder.md");
+        let flat = dir.path().join(".dot-agent-deck/work-done-coder.md");
+        assert!(
+            expected.exists(),
+            "work-done handoff must fall back to the 'default' instance dir \
+             when DOT_AGENT_DECK_CONFIG is unset: expected {} to exist; \
+             flat path {} exists = {}",
+            expected.display(),
+            flat.display(),
+            flat.exists(),
+        );
     }
 }

@@ -365,9 +365,12 @@ async fn run_delegate_work_done_loop(worker_command: &str, seed_claude_trust: bo
 
     // The work-done file is written by `handle_work_done` only after the
     // worker auto-submitted the injected prompt and ran the work-done CLI.
+    // Namespaced under the per-instance subdir (bustapipes/dot-agent-deck#1);
+    // with DOT_AGENT_DECK_CONFIG unset in the test env the id is "default".
     let work_done = cwd
         .path()
         .join(".dot-agent-deck")
+        .join("default")
         .join("work-done-coder.md");
     let ok = wait_for_path(&work_done, Duration::from_secs(120)).await;
     let snap = daemon
