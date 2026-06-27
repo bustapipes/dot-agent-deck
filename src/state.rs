@@ -9,7 +9,7 @@ use crate::agent_pty::AgentPtyRegistry;
 use crate::config_validation::sanitize_role_name;
 use crate::event::{
     AgentEvent, AgentType, BroadcastMsg, DISPLAY_NAME_METADATA_KEY, DelegateSignal, EventType,
-    OrchestrationSurface, WorkDoneSignal,
+    OrchestrationSurface, WorkDoneSignal, decorate_agent_command,
 };
 use crate::project_config::{OrchestrationRoleConfig, load_project_config};
 
@@ -491,8 +491,18 @@ async fn dispatch_one_owned(
         // event sent after `event_tx.subscribe()` — including the
         // new agent's first `SessionStart`.
         let mut event_rx = event_tx.subscribe();
+        // Issue #2 (LABELLING-ONLY): a clear=true respawn is a deck-spawned
+        // worker agent, so decorate its command with `-n <prefix>:<role>`
+        // (claude only). Daemon-side, so load the config here (design #7).
+        let agent_cfg = crate::config::DashboardConfig::load().agent;
+        let respawn_command = decorate_agent_command(
+            &role.command,
+            AgentType::from_command(Some(&role.command)),
+            &target_role,
+            &agent_cfg,
+        );
         match registry
-            .respawn_agent_for_pane(&pane_id, &role.command)
+            .respawn_agent_for_pane(&pane_id, &respawn_command)
             .await
         {
             Ok(new_agent_id) => {

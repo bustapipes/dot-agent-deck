@@ -51,6 +51,76 @@ impl AgentType {
     }
 }
 
+/// Decorate a deck-spawned agent launch command with a session label
+/// (issue #2, LABELLING-ONLY). For a `claude` command with a non-empty
+/// `cfg.session_name_prefix`, this appends a `-n <prefix>:<label>` argument so
+/// the spawned session is identifiable in claude's /resume picker, prompt box,
+/// and terminal title. Every other case returns `command` unchanged:
+///
+///   - `agent_type != Some(ClaudeCode)` (opencode / unknown / not-yet-known):
+///     the `-n` flag is claude-specific, so non-claude launches are untouched;
+///   - `cfg.session_name_prefix` empty: labelling disabled (opt-out).
+///
+/// Only deck-spawned AGENT commands are passed here; the user's own dashboard
+/// cards and mode side panes are deliberately left undecorated by their call
+/// sites so the user's `/resume` history is preserved.
+///
+/// Shell-safety is LOAD-BEARING. Appending an argument turns a bare-word
+/// `claude` into a whitespace command, which the daemon re-parses through
+/// `$SHELL -c` (see `src/agent_pty.rs` `command_needs_shell_wrap`). A label is
+/// a role or mode name and may contain spaces or shell metacharacters, so the
+/// value is POSIX single-quoted (with the `'\''` escape idiom for any embedded
+/// quote): it can never word-split into extra arguments or inject a command.
+///
+/// `--no-session-persistence` is NEVER appended: claude 2.1.195 rejects it for
+/// the interactive PTY launches the deck spawns ("can only be used with
+/// --print mode"), so the design's suppression half was dropped and only
+/// labelling remains.
+pub fn decorate_agent_command(
+    command: &str,
+    agent_type: Option<AgentType>,
+    label: &str,
+    cfg: &crate::config::AgentConfig,
+) -> String {
+    // Claude-only. Structured as a match so an OpenCode / future arm is a
+    // one-line add once an analogous flag is known.
+    match agent_type {
+        Some(AgentType::ClaudeCode) => {}
+        _ => return command.to_string(),
+    }
+    if cfg.session_name_prefix.is_empty() {
+        return command.to_string();
+    }
+    // Defense in depth (auditor): the single-quote below already blocks shell
+    // breakout, but the label can flow into a LIVE PTY line editor on the
+    // `write_to_pane`/mode path, where a raw ESC (or any ASCII control byte)
+    // could perturb the editor even though it can't escape the quoting. Strip
+    // ASCII control characters (0x00-0x1F, 0x7F) from the label before building
+    // the value -- mirroring the `display_name` control-char policy
+    // (`agent_pty::is_valid_display_name`).
+    let label: String = label.chars().filter(|c| !c.is_ascii_control()).collect();
+    let value = format!("{}:{}", cfg.session_name_prefix, label);
+    format!("{command} -n {}", shell_single_quote(&value))
+}
+
+/// POSIX single-quote `s` so it survives a `$SHELL -c` re-parse as exactly one
+/// word. Wraps in `'...'` and rewrites every embedded `'` as `'\''` (close
+/// quote, escaped literal quote, reopen quote) -- the only safe encoding of a
+/// single quote inside a single-quoted string.
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// `AgentEvent.metadata` key carrying a human-friendly card title (PRD #127
 /// finding #2). The daemon's live-surface path (`surface_spawned_pane`) sets
 /// this to the schedule's task name so an ALREADY-ATTACHED TUI titles the
@@ -459,5 +529,186 @@ mod tests {
             "timestamp": "2026-03-22T10:00:00Z"
         }"#;
         assert!(serde_json::from_str::<DaemonMessage>(json).is_err());
+    }
+
+    // ---- issue #2 (LABELLING-ONLY): decorate_agent_command contract ----
+    //
+    // RED (net-new TDD): both `decorate_agent_command` (intended home: this
+    // module, next to `AgentType` -- every launch site already imports
+    // `crate::event::AgentType`) and `crate::config::AgentConfig` do not exist
+    // yet, so this block FAILS TO COMPILE until the coder adds them. The helper
+    // contract per the operator's LABELLING-ONLY override of issue-2-design.md:
+    //
+    //   decorate_agent_command(command: &str, agent_type: Option<AgentType>,
+    //                          label: &str, cfg: &AgentConfig) -> String
+    //
+    //   - agent_type != Some(ClaudeCode)        -> return `command` unchanged
+    //   - else cfg.session_name_prefix is empty -> return `command` unchanged
+    //   - else append a shell-safe `-n` argument valued `<prefix>:<label>`
+    //   - NEVER append `--no-session-persistence` (it hard-errors on the
+    //     interactive PTY launches the deck spawns: exit 1, "can only be used
+    //     with --print mode"). Suppression is DROPPED.
+    use crate::config::AgentConfig;
+
+    /// Minimal single/double-quote-aware POSIX-ish tokenizer -- just enough to
+    /// prove how the decorated command re-parses under `$SHELL -c` (the deck
+    /// shell-wraps any whitespace-bearing command, src/agent_pty.rs). In
+    /// particular it proves a label containing a space stays ONE argument.
+    /// Inline because neither `shlex` nor `shell-words` is a declared dep.
+    fn split_shell_like(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut has_token = false;
+        let mut quote: Option<char> = None;
+        for c in s.chars() {
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    } else {
+                        cur.push(c);
+                    }
+                }
+                None => {
+                    if c == '\'' || c == '"' {
+                        quote = Some(c);
+                        has_token = true;
+                    } else if c.is_whitespace() {
+                        if has_token {
+                            out.push(std::mem::take(&mut cur));
+                            has_token = false;
+                        }
+                    } else {
+                        cur.push(c);
+                        has_token = true;
+                    }
+                }
+            }
+        }
+        if has_token {
+            out.push(cur);
+        }
+        out
+    }
+
+    /// The single token immediately following a bare `-n`, if any.
+    fn value_after_n(tokens: &[String]) -> Option<&String> {
+        let i = tokens.iter().position(|t| t == "-n")?;
+        tokens.get(i + 1)
+    }
+
+    // (a) claude + non-empty prefix -> exactly one `-n <prefix>:<label>`, and
+    // NEVER the dropped suppression flag.
+    #[test]
+    fn decorate_claude_appends_colon_label_never_suppression() {
+        let cfg = AgentConfig {
+            session_name_prefix: "dot-agent-deck".to_string(),
+        };
+        let out = decorate_agent_command("claude", Some(AgentType::ClaudeCode), "coder", &cfg);
+        assert!(
+            !out.contains("--no-session-persistence"),
+            "must NEVER append --no-session-persistence; got: {out}"
+        );
+        let tokens = split_shell_like(&out);
+        let val = value_after_n(&tokens)
+            .unwrap_or_else(|| panic!("expected a `-n` argument; got: {out}"));
+        assert_eq!(
+            val.as_str(),
+            "dot-agent-deck:coder",
+            "the -n value must be exactly '<prefix>:<label>'; got: {out}"
+        );
+    }
+
+    // (b) empty prefix disables labelling -> command unchanged.
+    #[test]
+    fn decorate_empty_prefix_leaves_claude_unchanged() {
+        let cfg = AgentConfig {
+            session_name_prefix: String::new(),
+        };
+        let out = decorate_agent_command("claude", Some(AgentType::ClaudeCode), "coder", &cfg);
+        assert_eq!(out, "claude", "an empty prefix must disable labelling");
+    }
+
+    // (c) labelling is claude-only -> OpenCode, the AgentType::None variant, and
+    // a `None` agent_type are all left untouched even with a non-empty prefix.
+    #[test]
+    fn decorate_non_claude_left_untouched() {
+        let cfg = AgentConfig {
+            session_name_prefix: "dot-agent-deck".to_string(),
+        };
+        assert_eq!(
+            decorate_agent_command("opencode", Some(AgentType::OpenCode), "coder", &cfg),
+            "opencode",
+            "OpenCode must be left untouched (claude-only labelling)"
+        );
+        assert_eq!(
+            decorate_agent_command("opencode", Some(AgentType::None), "coder", &cfg),
+            "opencode",
+            "AgentType::None must be left untouched"
+        );
+        assert_eq!(
+            decorate_agent_command("opencode", None, "coder", &cfg),
+            "opencode",
+            "a None agent_type must be left untouched"
+        );
+    }
+
+    // (d) shell-safety / injection guard: a label with a space must stay ONE
+    // `-n` argument. The decorated command is re-parsed by `$SHELL -c`, so a raw
+    // (unquoted/unsanitized) space would word-split into an extra argument.
+    // Strategy-agnostic: single-quoting preserves the spaced value; sanitizing
+    // strips the space -- either way it's exactly `claude -n <one-token>`.
+    #[test]
+    fn decorate_spaced_label_stays_single_argument() {
+        let cfg = AgentConfig {
+            session_name_prefix: "dot-agent-deck".to_string(),
+        };
+        let out = decorate_agent_command("claude", Some(AgentType::ClaudeCode), "my mode", &cfg);
+        assert!(
+            !out.contains("--no-session-persistence"),
+            "must NEVER append --no-session-persistence; got: {out}"
+        );
+        let tokens = split_shell_like(&out);
+        assert_eq!(
+            tokens.len(),
+            3,
+            "label must stay ONE `-n` arg (no word-splitting); got tokens {tokens:?} from: {out}"
+        );
+        assert_eq!(tokens[0], "claude");
+        assert_eq!(tokens[1], "-n");
+        assert!(
+            tokens[2].starts_with("dot-agent-deck:"),
+            "the -n value must carry the '<prefix>:' label as one token; got {:?} from: {out}",
+            tokens[2]
+        );
+    }
+
+    // (e) defense-in-depth (auditor): ASCII control characters in the label are
+    // stripped before the `-n` value is built, while normal characters and
+    // spaces survive. The single-quote already blocks shell breakout; stripping
+    // keeps a raw ESC (or NUL/newline/DEL) out of the value so it can't perturb
+    // the live line editor on the write_to_pane/mode path -- mirroring the
+    // display_name control-char policy.
+    #[test]
+    fn decorate_strips_control_chars_from_label() {
+        let cfg = AgentConfig {
+            session_name_prefix: "dot-agent-deck".to_string(),
+        };
+        // Label peppered with ESC, NUL, newline, and DEL around normal text and
+        // an interior space (the space must survive; the control bytes must not).
+        let out = decorate_agent_command(
+            "claude",
+            Some(AgentType::ClaudeCode),
+            "my\x1b[31m mo\x00de\n\x7f",
+            &cfg,
+        );
+        let tokens = split_shell_like(&out);
+        let val = value_after_n(&tokens)
+            .unwrap_or_else(|| panic!("expected a `-n` argument; got: {out}"));
+        assert_eq!(
+            val.as_str(),
+            "dot-agent-deck:my[31m mode",
+            "control chars must be stripped while normal chars and the space survive; got: {out}"
+        );
     }
 }

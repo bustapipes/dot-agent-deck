@@ -26,6 +26,10 @@ pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ),
     ("bell.on_error", "Bell on agent error (default: true)"),
     (
+        "agent.session_name_prefix",
+        "Label deck-spawned claude sessions as '<prefix>:<role-or-mode>' via -n; empty disables (default: dot-agent-deck)",
+    ),
+    (
         "idle_art.enabled",
         "Enable ASCII art in dashboard idle cards (default: false)",
     ),
@@ -151,6 +155,31 @@ impl BellConfig {
     }
 }
 
+/// Agent-session decoration (issue #2, LABELLING-ONLY). When
+/// `session_name_prefix` is non-empty, the deck appends a shell-safe
+/// `-n <prefix>:<label>` argument to every claude command it spawns (NOT the
+/// user's own dashboard cards / mode side panes), so deck-spawned sessions are
+/// identifiable in claude's /resume picker, prompt box, and terminal title.
+/// The empty string disables labelling. Default `dot-agent-deck` = ON.
+///
+/// NOTE: the suppression half from the original design (a `session_persistence`
+/// knob driving `--no-session-persistence`) was DROPPED -- claude 2.1.195
+/// rejects that flag for interactive launches ("can only be used with --print
+/// mode") and the deck only ever spawns interactive PTYs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    pub session_name_prefix: String,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            session_name_prefix: "dot-agent-deck".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdleArtConfig {
@@ -178,6 +207,7 @@ impl Default for IdleArtConfig {
 pub struct DashboardConfig {
     pub default_command: String,
     pub bell: BellConfig,
+    pub agent: AgentConfig,
     pub idle_art: IdleArtConfig,
     pub auto_config_prompt: bool,
 }
@@ -187,6 +217,7 @@ impl Default for DashboardConfig {
         Self {
             default_command: String::new(),
             bell: BellConfig::default(),
+            agent: AgentConfig::default(),
             idle_art: IdleArtConfig::default(),
             auto_config_prompt: true,
         }
@@ -231,6 +262,7 @@ impl DashboardConfig {
             "bell.on_waiting_for_input" => Ok(self.bell.on_waiting_for_input.to_string()),
             "bell.on_idle" => Ok(self.bell.on_idle.to_string()),
             "bell.on_error" => Ok(self.bell.on_error.to_string()),
+            "agent.session_name_prefix" => Ok(self.agent.session_name_prefix.clone()),
             "idle_art.enabled" => Ok(self.idle_art.enabled.to_string()),
             "idle_art.provider" => Ok(self.idle_art.provider.clone()),
             "idle_art.model" => Ok(self.idle_art.model.clone()),
@@ -263,6 +295,10 @@ impl DashboardConfig {
             }
             "bell.on_error" => {
                 self.bell.on_error = parse_bool(value)?;
+                Ok(())
+            }
+            "agent.session_name_prefix" => {
+                self.agent.session_name_prefix = value.to_string();
                 Ok(())
             }
             "idle_art.enabled" => {
@@ -1387,6 +1423,81 @@ on_idle = true
         assert!(!dc.bell.enabled);
         assert!(dc.bell.on_idle);
         assert!(dc.bell.on_waiting_for_input);
+    }
+
+    // ---- issue #2 (LABELLING-ONLY): agent.session_name_prefix config knob ----
+    //
+    // RED (net-new TDD): `AgentConfig` and the `agent.session_name_prefix`
+    // plumbing (sub-struct + `DashboardConfig::agent` field + get_field/set_field
+    // arms) do not exist yet, so the four tests that touch them FAIL TO COMPILE
+    // until the coder adds them. The plumbing is the standard sub-struct +
+    // #[serde(default)] + Default + DashboardConfig field + get/set arms. The
+    // default is NON-empty ('dot-agent-deck') -- labelling is ON by default;
+    // the empty string disables it.
+    //
+    // NOTE: there is intentionally NO `agent.session_persistence` key.
+    // Suppression (`--no-session-persistence`) was DROPPED because it hard-errors
+    // on the interactive PTY launches the deck spawns, so labelling is the only
+    // knob. `agent_session_persistence_key_was_dropped` guards that.
+
+    #[test]
+    fn agent_config_default_prefix_is_dot_agent_deck() {
+        let ac = AgentConfig::default();
+        assert_eq!(ac.session_name_prefix, "dot-agent-deck");
+    }
+
+    #[test]
+    fn dashboard_config_without_agent_section_uses_default_prefix() {
+        let dc: DashboardConfig = toml::from_str("default_command = \"x\"").unwrap();
+        assert_eq!(dc.agent.session_name_prefix, "dot-agent-deck");
+    }
+
+    #[test]
+    fn dashboard_config_with_agent_section_parses_prefix() {
+        let toml_str = r#"
+[agent]
+session_name_prefix = "team-x"
+"#;
+        let dc: DashboardConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(dc.agent.session_name_prefix, "team-x");
+    }
+
+    #[test]
+    fn agent_session_name_prefix_get_set_roundtrip() {
+        let mut dc = DashboardConfig::default();
+        assert_eq!(
+            dc.get_field("agent.session_name_prefix").unwrap(),
+            "dot-agent-deck"
+        );
+        dc.set_field("agent.session_name_prefix", "team-x").unwrap();
+        assert_eq!(dc.get_field("agent.session_name_prefix").unwrap(), "team-x");
+        assert_eq!(dc.agent.session_name_prefix, "team-x");
+        // The empty string disables labelling and must round-trip cleanly.
+        dc.set_field("agent.session_name_prefix", "").unwrap();
+        assert_eq!(dc.get_field("agent.session_name_prefix").unwrap(), "");
+    }
+
+    // Guard: `agent.session_persistence` was DROPPED -- it must not be a
+    // recognized config key (neither gettable, settable, nor advertised). This
+    // test references only pre-existing symbols, so it would pass against today's
+    // code; its job is to FAIL if the coder wrongly re-adds the persistence knob.
+    #[test]
+    fn agent_session_persistence_key_was_dropped() {
+        let mut dc = DashboardConfig::default();
+        assert!(
+            dc.get_field("agent.session_persistence").is_err(),
+            "agent.session_persistence must NOT be a recognized key (suppression dropped)"
+        );
+        assert!(
+            dc.set_field("agent.session_persistence", "false").is_err(),
+            "agent.session_persistence must NOT be settable (suppression dropped)"
+        );
+        assert!(
+            !CONFIG_KEYS
+                .iter()
+                .any(|(k, _)| *k == "agent.session_persistence"),
+            "agent.session_persistence must not be advertised in CONFIG_KEYS"
+        );
     }
 
     #[test]

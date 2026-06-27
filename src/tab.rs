@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 
 use crate::agent_pty::TabMembership;
-use crate::event::{AgentType, EventType};
+use crate::event::{AgentType, EventType, decorate_agent_command};
 use crate::mode_manager::{ModeManager, ModeManagerError};
 use crate::pane::{AgentSpawnOptions, CloseTabOutcome, PaneController};
 use crate::project_config::{ModeConfig, OrchestrationConfig, resolve_orchestration_name};
@@ -504,6 +504,13 @@ impl TabManager {
         // unnamed orchestrations.
         let resolved_name = resolve_orchestration_name(&config.name, std::path::Path::new(cwd));
 
+        // Issue #2 (LABELLING-ONLY): every deck-spawned role pane is a deck
+        // agent, so decorate its command with `-n <prefix>:<role>` (claude
+        // only, via `decorate_agent_command`). Load the config once for the
+        // whole orchestration. Covers BOTH callers of this site (the live
+        // new-pane path and the cold/daemon-empty restore path).
+        let agent_cfg = crate::config::DashboardConfig::load().agent;
+
         // PRD #107 / orchestration-identity fix: decouple the display TITLE
         // from the orchestration IDENTITY. `resolved_name` is the canonical
         // identity (config name, or the cwd-basename fallback for an unnamed
@@ -526,6 +533,10 @@ impl TabManager {
         // `list_agents` and the TUI rebuilds the orchestration tab on
         // reconnect instead of stranding all role panes on the dashboard.
         for (role_index, role) in config.roles.iter().enumerate() {
+            let agent_type = AgentType::from_command(Some(&role.command));
+            // Decorate the command for claude role panes (label = role name).
+            let role_command =
+                decorate_agent_command(&role.command, agent_type.clone(), &role.name, &agent_cfg);
             let opts = AgentSpawnOptions {
                 display_name: Some(role.name.as_str()),
                 tab_membership: Some(TabMembership::Orchestration {
@@ -551,10 +562,10 @@ impl TabManager {
                 // back via `list_agents` on reconnect so the hydration
                 // path can build the placeholder session with the right
                 // type instead of "No agent".
-                agent_type: AgentType::from_command(Some(&role.command)),
+                agent_type,
             };
             let (pane_id, _resolved) = match self.pane_controller.create_pane_with_options(
-                Some(&role.command),
+                Some(&role_command),
                 Some(cwd),
                 opts,
             ) {

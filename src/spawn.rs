@@ -46,7 +46,10 @@ use tokio::sync::broadcast;
 use crate::agent_pty::{
     AgentPtyRegistry, DOT_AGENT_DECK_PANE_ID, SpawnOptions, TabMembership, command_needs_shell_wrap,
 };
-use crate::event::{AgentEvent, AgentType, BroadcastMsg, DISPLAY_NAME_METADATA_KEY, EventType};
+use crate::event::{
+    AgentEvent, AgentType, BroadcastMsg, DISPLAY_NAME_METADATA_KEY, EventType,
+    decorate_agent_command,
+};
 use crate::project_config::{ProjectConfig, load_project_config, resolve_orchestration_name};
 use crate::scheduler::{Notifier, NotifyEvent};
 
@@ -254,6 +257,23 @@ pub async fn spawn(
     match target {
         SpawnTarget::SingleAgent { command } => {
             let pane_id = next_pane_id(&req.task_name, None);
+            // Issue #2 (LABELLING-ONLY): a scheduled single-agent card is a
+            // deck-spawned agent, so decorate its command with
+            // `-n <prefix>:<task>` (claude only). Label = the schedule/task name,
+            // or "scheduled" when unnamed. Decorate BEFORE `pin_sh` is computed
+            // so the now-whitespace command pins its wrapper shell correctly.
+            // Daemon-side: load the config here (design #7).
+            let command = {
+                let agent_cfg = crate::config::DashboardConfig::load().agent;
+                let label = if req.task_name.is_empty() {
+                    "scheduled"
+                } else {
+                    req.task_name.as_str()
+                };
+                command.map(|c| {
+                    decorate_agent_command(&c, AgentType::from_command(Some(&c)), label, &agent_cfg)
+                })
+            };
             // PRD #127 C2: only pin the `-c` wrapper shell to a deterministic
             // `/bin/sh` when the command ACTUALLY needs shell-wrapping (it has
             // whitespace → a shell command line). A single bare word is exec'd
@@ -321,6 +341,10 @@ pub async fn spawn(
             // the orchestrator pane's `SessionStart` can't be missed regardless
             // of spawn order (the orchestrator role is not necessarily first).
             let event_rx = event_tx.map(|tx| tx.subscribe());
+            // Issue #2 (LABELLING-ONLY): scheduler-spawned orchestration roles
+            // are deck agents -- decorate each with `-n <prefix>:<role>` (claude
+            // only). Label = role name. Daemon-side: load the config once.
+            let agent_cfg = crate::config::DashboardConfig::load().agent;
             for role in &roles {
                 let pane_id = next_pane_id(&req.task_name, Some(role.role_index));
                 let membership = TabMembership::Orchestration {
@@ -331,14 +355,29 @@ pub async fn spawn(
                     orchestration_cwd: Some(req.working_dir.clone()),
                     display_title: None,
                 };
+                let role_command = decorate_agent_command(
+                    &role.command,
+                    AgentType::from_command(Some(&role.command)),
+                    &role.role_name,
+                    &agent_cfg,
+                );
+                // Issue #2 (LABELLING-ONLY): decoration can turn a bare-word role
+                // command (e.g. `claude`) into a whitespace command
+                // (`claude -n '<prefix>:<role>'`), so recompute the shell-wrap
+                // decision AFTER decoration -- mirroring the single-agent branch
+                // above. Otherwise the now-multi-word command would wrap under the
+                // daemon's `$SHELL` instead of the deterministic `/bin/sh`
+                // (PRD #127 C2). A still-bare-word command (non-claude / empty
+                // prefix) keeps `pin_sh == false` exactly as before.
+                let pin_sh = command_needs_shell_wrap(&role_command);
                 let id = spawn_one(
                     registry,
-                    Some(&role.command),
+                    Some(&role_command),
                     &req.working_dir,
                     &pane_id,
                     Some(membership),
                     &req.task_name,
-                    false,
+                    pin_sh,
                     notifier,
                 )?;
                 agents.push(SpawnedAgent {

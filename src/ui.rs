@@ -19,7 +19,7 @@ use crate::ascii_art::{AsciiArtResult, generate_ascii_art};
 use crate::config;
 use crate::config::{BellConfig, DashboardConfig, IdleArtConfig};
 use crate::embedded_pane::{EmbeddedPaneController, HydratedPane};
-use crate::event::{AgentType, EventType, OrchestrationSurface};
+use crate::event::{AgentType, EventType, OrchestrationSurface, decorate_agent_command};
 use crate::features::Features;
 // PRD #80 introduced a UI-dispatch `Action` enum in this module (the renamed
 // `KeyResult`), which collides with the keybinding-action enum. Import the
@@ -5695,8 +5695,20 @@ fn dispatch_action(
                                             });
                                         }
                                         if let Some(saved) = ui.pane_metadata.get(&new_id) {
-                                            let agent_cmd = saved.command.clone();
-                                            if !agent_cmd.is_empty() {
+                                            let raw_cmd = saved.command.clone();
+                                            if !raw_cmd.is_empty() {
+                                                // Issue #2 (LABELLING-ONLY): the mode
+                                                // left-agent is a deck-spawned agent
+                                                // typed into the shell; decorate it with
+                                                // `-n <prefix>:<mode>` (claude only)
+                                                // BEFORE it is written to the pane.
+                                                let agent_cfg = DashboardConfig::load().agent;
+                                                let agent_cmd = decorate_agent_command(
+                                                    &raw_cmd,
+                                                    AgentType::from_command(Some(&raw_cmd)),
+                                                    &mode_name,
+                                                    &agent_cfg,
+                                                );
                                                 let _ = pane.write_to_pane(&new_id, &agent_cmd);
                                             }
                                         }
@@ -7069,7 +7081,19 @@ pub fn run_tui(
                                 let _ = pane.write_to_pane(&new_id, init_cmd);
                             }
                             if !saved_pane.command.is_empty() {
-                                let _ = pane.write_to_pane(&new_id, &saved_pane.command);
+                                // Issue #2 (LABELLING-ONLY): restored mode
+                                // left-agent -- decorate with `-n <prefix>:<mode>`
+                                // (claude only) BEFORE writing it to the shell.
+                                // (`mode_agent_type` was already moved into the
+                                // spawn opts above, so re-derive from the command.)
+                                let agent_cfg = DashboardConfig::load().agent;
+                                let agent_cmd = decorate_agent_command(
+                                    &saved_pane.command,
+                                    AgentType::from_command(Some(saved_pane.command.as_str())),
+                                    &mode_config.name,
+                                    &agent_cfg,
+                                );
+                                let _ = pane.write_to_pane(&new_id, &agent_cmd);
                             }
                         }
                         Err(e) => {
@@ -7100,8 +7124,23 @@ pub fn run_tui(
                             // PRD #76 M2.13: infer agent_type from the
                             // saved command for the fallback path too.
                             let fb_agent_type = AgentType::from_command(cmd);
+                            // Issue #2 (LABELLING-ONLY): this fallback still spawns
+                            // the mode LEFT-AGENT's command, so decorate it with
+                            // `-n <prefix>:<mode>` (claude only) -- mirroring the
+                            // primary mode-restore path above -- otherwise a mode
+                            // agent created via the fallback loses its
+                            // `dot-agent-deck:<mode>` label.
+                            let fb_command = cmd.map(|c| {
+                                let agent_cfg = DashboardConfig::load().agent;
+                                decorate_agent_command(
+                                    c,
+                                    fb_agent_type.clone(),
+                                    &mode_config.name,
+                                    &agent_cfg,
+                                )
+                            });
                             match pane.create_pane_with_options(
-                                cmd,
+                                fb_command.as_deref(),
                                 Some(&saved_pane.dir),
                                 AgentSpawnOptions {
                                     display_name: None,
@@ -7166,8 +7205,22 @@ pub fn run_tui(
                     // PRD #76 M2.13: infer agent_type from saved command
                     // for this outer-error fallback as well.
                     let fb_agent_type = AgentType::from_command(cmd);
+                    // Issue #2 (LABELLING-ONLY): this outer-error fallback also
+                    // spawns the mode LEFT-AGENT's command, so decorate it with
+                    // `-n <prefix>:<mode>` (claude only) -- mirroring the primary
+                    // mode-restore path -- otherwise a mode agent created via the
+                    // fallback loses its `dot-agent-deck:<mode>` label.
+                    let fb_command = cmd.map(|c| {
+                        let agent_cfg = DashboardConfig::load().agent;
+                        decorate_agent_command(
+                            c,
+                            fb_agent_type.clone(),
+                            &mode_config.name,
+                            &agent_cfg,
+                        )
+                    });
                     match pane.create_pane_with_options(
-                        cmd,
+                        fb_command.as_deref(),
                         Some(&saved_pane.dir),
                         AgentSpawnOptions {
                             display_name: None,
